@@ -275,8 +275,35 @@ func readEntry(raw []byte, e entry) ([]byte, error) {
 	return chunk, nil
 }
 
-func readAt(path string, off, n uint32) ([]byte, error) {
+type unpatchedGameFile struct {
+	*os.File
+	originals []originalSlot
+}
+
+func openUnpatchedGameFile(path string) (*unpatchedGameFile, error) {
 	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	originalBytes.RLock()
+	originals := originalBytes.byWad[wadKey(path)]
+	originalBytes.RUnlock()
+	return &unpatchedGameFile{f, originals}, nil
+}
+
+func (g *unpatchedGameFile) ReadAt(p []byte, off int64) (int, error) {
+	n, err := g.File.ReadAt(p, off)
+	for _, o := range g.originals {
+		lo, hi := max(off, o.off), min(off+int64(n), o.off+int64(len(o.data)))
+		if lo < hi {
+			copy(p[lo-off:hi-off], o.data[lo-o.off:hi-o.off])
+		}
+	}
+	return n, err
+}
+
+func readAt(path string, off, n uint32) ([]byte, error) {
+	f, err := openUnpatchedGameFile(path)
 	if err != nil {
 		return nil, err
 	}

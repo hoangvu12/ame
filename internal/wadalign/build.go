@@ -225,6 +225,9 @@ func (b *Builder) Add(packagePath string) error {
 	}
 	label := filepath.Base(packagePath)
 	placed, err := b.placePackage(packagePath, label)
+	if err == nil {
+		err = b.overlapsPlaced(placed.chunks)
+	}
 	if err != nil {
 		if errors.Is(err, ErrCancelled) || errors.Is(err, ErrGameFilesPatched) {
 			return err
@@ -244,6 +247,33 @@ func (b *Builder) Add(packagePath string) error {
 	b.mapRebuilt = b.mapRebuilt || placed.mapRebuilt
 	b.skins = append(b.skins, label)
 	return nil
+}
+
+func (b *Builder) overlapsPlaced(chunks []placedChunk) error {
+	byWad := map[string][]placedChunk{}
+	for _, c := range chunks {
+		k := wadKey(c.wad)
+		if byWad[k] == nil {
+			byWad[k] = append([]placedChunk(nil), b.chunksByWad[k]...)
+		}
+		byWad[k] = append(byWad[k], c)
+	}
+	for _, cs := range byWad {
+		if off, ok := firstOverlap(cs); ok {
+			return fmt.Errorf("%s: two of its chunks overlap at %d", filepath.Base(cs[0].wad), off)
+		}
+	}
+	return nil
+}
+
+func firstOverlap(chunks []placedChunk) (uint32, bool) {
+	sort.SliceStable(chunks, func(i, j int) bool { return chunks[i].slot.Off < chunks[j].slot.Off })
+	for i := 1; i < len(chunks); i++ {
+		if chunks[i-1].slot.Off+chunks[i-1].slot.CSZ > chunks[i].slot.Off {
+			return chunks[i].slot.Off, true
+		}
+	}
+	return 0, false
 }
 
 func (b *Builder) placePackage(path, label string) (*placement, error) {
@@ -657,6 +687,19 @@ func (b *Builder) place(pkg *skinPackage, label string) (*placement, error) {
 		data []byte
 	}
 	var ownBins []ownBin
+	meshAt := map[uint32]uint64{}
+	for _, ph := range files.order {
+		f := files.files[ph]
+		slot, ok := s.champTOC.get(ph)
+		if !ok || !bytes.HasPrefix(f.data, sknMagic) || !hasPrefixFold(f.wad, champPrefix) {
+			continue
+		}
+		_, named := hashToPath[ph]
+		kept, taken := meshAt[slot.Off]
+		if _, keptNamed := hashToPath[kept]; !taken || (named && !keptNamed) {
+			meshAt[slot.Off] = ph
+		}
+	}
 	for _, ph := range files.order {
 		if ph == skin0PH {
 			continue
@@ -679,6 +722,10 @@ func (b *Builder) place(pkg *skinPackage, label string) (*placement, error) {
 			slot, ok := s.champTOC.get(ph)
 			if !ok {
 				return nil, fmt.Errorf("mesh %#016x has no slot in %s.wad.client", ph, champion)
+			}
+			if meshAt[slot.Off] != ph {
+				Logf("WadAlign: %s: left out mesh %#016x: the game stores it in the same bytes as mesh %#016x, which it keeps", label, ph, meshAt[slot.Off])
+				continue
 			}
 			if err := s.take(s.champWad, ph); err != nil {
 				return nil, err
@@ -930,7 +977,7 @@ func (b *Builder) place(pkg *skinPackage, label string) (*placement, error) {
 	if err != nil {
 		return nil, err
 	}
-	s.writeBin(skin0PH, stubSlot, data)
+	s.chunks = append(s.chunks, placedChunk{s.champWad, stubSlot, data})
 
 	for _, ob := range ownBins {
 		pool, slots, n := copySet(s.usedPool), copySet(s.usedSlots), len(s.chunks)
@@ -943,6 +990,7 @@ func (b *Builder) place(pkg *skinPackage, label string) (*placement, error) {
 			Logf("WadAlign: %s: left out BIN %#016x (another character's): %v", label, ob.ph, err)
 		}
 	}
+	s.copyToMap()
 	Logf("WadAlign: placed %s (%s): skin0.bin in %d Global slot(s), %d slot(s) in all", label, champion, len(links), len(s.chunks))
 	return &placement{s.chunks, s.usedPool, s.usedSlots, mb, false}, nil
 }
@@ -955,7 +1003,7 @@ func (s *placeState) placeOwnBin(ph uint64, data []byte, slot entry) error {
 	if padded, err := padPropExact(data, int(slot.USZ), 100); err == nil {
 		out, err := s.b.aligned(padded, slot, key, skinFrame(3))
 		if err == nil {
-			s.writeBin(ph, slot, out)
+			s.chunks = append(s.chunks, placedChunk{s.champWad, slot, out})
 			return nil
 		}
 		var fit *fitError
@@ -979,25 +1027,28 @@ func (s *placeState) placeOwnBin(ph uint64, data []byte, slot entry) error {
 	if err != nil {
 		return err
 	}
-	s.writeBin(ph, slot, out)
+	s.chunks = append(s.chunks, placedChunk{s.champWad, slot, out})
 	return nil
 }
 
-// writeBin writes a BIN into the champion's WAD and into the map's WAD when
-// the map holds the same file: the game reads the map's copy of another
-// character's BIN (Zed's shadow) instead of the champion's.
-func (s *placeState) writeBin(ph uint64, slot entry, data []byte) {
-	s.chunks = append(s.chunks, placedChunk{s.champWad, slot, data})
+// The game reads the map's copy of another character's files (Zed's shadow)
+// instead of the champion's.
+func (s *placeState) copyToMap() {
 	if s.b.mapID == 0 {
 		return
 	}
 	mapWad := filepath.Join(s.b.finalDir, "Maps", "Shipping", fmt.Sprintf("Map%d.wad.client", s.b.mapID))
-	twin, ok := s.freeSlot(mapWad, ph, int(slot.USZ))
-	if !ok || twin.CSZ != slot.CSZ || twin.USZ != slot.USZ || twin.Ck != slot.Ck {
-		return
+	for _, c := range s.chunks {
+		if c.wad != s.champWad {
+			continue
+		}
+		twin, ok := s.freeSlot(mapWad, c.slot.Hash, int(c.slot.USZ))
+		if !ok || twin.CSZ != c.slot.CSZ || twin.USZ != c.slot.USZ || twin.Ck != c.slot.Ck {
+			continue
+		}
+		s.usedSlots[slotKey{wadKey(mapWad), c.slot.Hash}] = true
+		s.chunks = append(s.chunks, placedChunk{mapWad, twin, c.data})
 	}
-	s.usedSlots[slotKey{wadKey(mapWad), ph}] = true
-	s.chunks = append(s.chunks, placedChunk{mapWad, twin, data})
 }
 
 func (b *Builder) championLocale(champion string) string {
@@ -1116,13 +1167,10 @@ func checkedWad(src string, chunks []placedChunk) (WadPatch, error) {
 		return WadPatch{}, err
 	}
 	wp := WadPatch{Game: src, Size: st.Size(), TOCSHA256: sha256Hex(append(head, raw...))}
-	sort.SliceStable(chunks, func(i, j int) bool { return chunks[i].slot.Off < chunks[j].slot.Off })
-	for i := 1; i < len(chunks); i++ {
-		if chunks[i-1].slot.Off+chunks[i-1].slot.CSZ > chunks[i].slot.Off {
-			return WadPatch{}, fmt.Errorf("%s: two chunks overlap at %d", src, chunks[i].slot.Off)
-		}
+	if off, ok := firstOverlap(chunks); ok {
+		return WadPatch{}, fmt.Errorf("%s: two chunks overlap at %d", src, off)
 	}
-	f, err := os.Open(src)
+	f, err := openUnpatchedGameFile(src)
 	if err != nil {
 		return WadPatch{}, err
 	}

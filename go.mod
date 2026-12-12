@@ -1,6 +1,6 @@
 module github.com/hoangvu12/ame
 
-go 1.22
+go 1.23
 
 require (
 	github.com/cespare/xxhash/v2 v2.3.0

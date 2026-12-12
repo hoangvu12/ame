@@ -157,6 +157,10 @@ func goBuild(t *testing.T, finalDir string, mapID int, packages []string) refBui
 
 func compareBuild(t *testing.T, label string, want, got refBuild) {
 	t.Helper()
+	if strings.Contains(want.Error, "two chunks overlap") {
+		t.Logf("%s: not compared: Rose cannot build it (%s)", label, want.Error)
+		return
+	}
 	if strings.Join(want.Skins, ",") != strings.Join(got.Skins, ",") {
 		t.Errorf("%s: placed %v, Rose placed %v", label, got.Skins, want.Skins)
 		return

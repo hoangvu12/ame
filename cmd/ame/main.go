@@ -9,8 +9,10 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime/debug"
 	"strings"
 	"syscall"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -26,6 +28,7 @@ import (
 	"github.com/hoangvu12/ame/internal/startup"
 	"github.com/hoangvu12/ame/internal/updater"
 	"github.com/hoangvu12/ame/internal/wadalign"
+	"github.com/hoangvu12/ame/internal/wadpatch"
 )
 
 // Version is set at build time via -ldflags
@@ -290,9 +293,45 @@ func cleanup() {
 	skin.Shutdown()
 	display.Pause()
 	fmt.Println("\n  Shutting down...")
+	display.Log("Shutting down")
 	server.HandleCleanup()
+	if wadpatch.Applied() {
+		startPostGameRestorer()
+	}
 
 	killPenguLoader()
+}
+
+func startPostGameRestorer() {
+	exe, err := os.Executable()
+	if err != nil {
+		return
+	}
+	cmd := exec.Command(exe, "--restore")
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		HideWindow:    true,
+		CreationFlags: windows.DETACHED_PROCESS | syscall.CREATE_NEW_PROCESS_GROUP,
+	}
+	if err := cmd.Start(); err != nil {
+		display.Log("WadAlign: could not leave a restorer for after the game: " + err.Error())
+		return
+	}
+	display.Log("WadAlign: the game files are restored when League's game ends")
+}
+
+func removeLegacyFiles() {
+	for _, name := range []string{"manager", "mods", "tools", "runtimes", "overlay", "overlay-maps.fantome", "ltk-rebuild-times.json"} {
+		os.RemoveAll(filepath.Join(config.AmeDir, name))
+	}
+}
+
+func keepCrashOutput() {
+	f, err := os.OpenFile(filepath.Join(config.AmeDir, "logs", "crash.txt"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o644)
+	if err != nil {
+		return
+	}
+	fmt.Fprintf(f, "--- ame %s started %s\n", Version, time.Now().Format(time.RFC3339))
+	debug.SetCrashOutput(f, debug.CrashOptions{})
 }
 
 // hasFlag checks if a command-line flag is present.
@@ -442,6 +481,7 @@ func main() {
 
 	// The session's log starts here, so what happens during setup is kept.
 	display.OpenDiagnostics(Version)
+	keepCrashOutput()
 
 	wadalign.Logf = func(format string, args ...any) {
 		display.Log(fmt.Sprintf(format, args...))
@@ -462,6 +502,7 @@ func main() {
 	// everything else (state, settings, custom mods) works immediately.
 	go func() {
 		go skin.RemoveLocalGenerator()
+		go removeLegacyFiles()
 		if err := server.StartServer(PORT); err != nil {
 			display.Log(fmt.Sprintf("! Server error: %v", err))
 			fmt.Printf("\n  ! Could not start ame's server: %v\n", err)

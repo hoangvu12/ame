@@ -3,7 +3,6 @@ package wadalign
 import (
 	"crypto/sha1"
 	"encoding/binary"
-	"os"
 	"regexp"
 	"sort"
 	"sync"
@@ -169,7 +168,7 @@ var binIndexCache = struct {
 }{m: map[string]map[uint64][]binRef{}}
 
 func forEachGameBin(wadPath string, t *toc, check func() error, fn func(ph uint64, data []byte) bool) error {
-	f, err := os.Open(wadPath)
+	f, err := openUnpatchedGameFile(wadPath)
 	if err != nil {
 		return err
 	}

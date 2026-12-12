@@ -925,7 +925,7 @@ func (p *modPlacer) gameCopies(files []modEntry, wads []string, mine map[slotKey
 			continue
 		}
 		sort.SliceStable(wanted, func(i, j int) bool { return wanted[i].Off < wanted[j].Off })
-		f, err := os.Open(w)
+		f, err := openUnpatchedGameFile(w)
 		if err != nil {
 			return nil, err
 		}

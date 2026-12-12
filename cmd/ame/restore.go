@@ -13,7 +13,7 @@ func runRestore() int {
 	for wadpatch.GameRunning() {
 		time.Sleep(5 * time.Second)
 	}
-	if !acquireInstanceLock() {
+	if !waitForInstanceLock(lockWaitTimeout) {
 		return 0
 	}
 	if err := wadpatch.Restore(); err != nil && !errors.Is(err, wadalign.ErrRecordLost) {

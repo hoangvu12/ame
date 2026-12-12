@@ -1,7 +1,6 @@
-- Skins work again: Ame now applies them itself, without the separate patcher it used before
-- Skins are put in place during champ select, so the game loads with them right away
-- The game files are put back to normal after every game, dodge or when Ame closes
-- If Ame closes unexpectedly during a game, the files are put back the next time Ame starts or the next time you sign in to Windows
-- Fixed Zed's shadow not using the chosen skin
-- Uninstalling Ame now puts the game files back before removing it
-- Removed the map preparation setting, which is no longer needed
+- Changing skins in the lobby now switches straight to the new set, with no moment where the game files are left half done
+- If you close Ame during a game, the game files are put back as soon as the game ends
+- Fixed some skins (like shadows and summoned units) showing the default look on Summoner's Rift
+- Fixed a few Zed skins stopping every other skin in the lobby from applying
+- Ame now saves a crash report when it closes unexpectedly, to help track down problems
+- Removed leftover files from the old skin patcher to free up disk space

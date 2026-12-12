@@ -44,13 +44,16 @@ func finalDir(gameDir string) string {
 	return filepath.Join(gameDir, "DATA", "FINAL")
 }
 
-// Build takes any applied patch out of the game files, then builds one patch
-// for the game in gameDir from packages (skin packages or extracted mod
-// folders), placed in order. mapID is the coming game's map, 0 when unknown.
-// leftOut holds each package that did not fit, with the reason.
+// Build builds one patch for the game in gameDir from packages (skin packages
+// or extracted mod folders), placed in order, against the game's own bytes:
+// an applied patch stays in the game files meanwhile. mapID is the coming
+// game's map, 0 when unknown. leftOut holds each package that did not fit,
+// with the reason.
 func Build(gameDir string, mapID int, packages []string, cancelled func() bool) (p *wadalign.Patch, leftOut map[string]error, err error) {
-	if err := Restore(); err != nil {
-		return nil, nil, err
+	if store().Stale() {
+		if err := Restore(); err != nil {
+			return nil, nil, err
+		}
 	}
 	b, err := wadalign.NewBuilder(finalDir(gameDir), mapID, cancelled)
 	if err != nil {
@@ -81,14 +84,11 @@ func Build(gameDir string, mapID int, packages []string, cancelled func() bool) 
 	return p, leftOut, nil
 }
 
-// Write puts p into the game files, after taking out any other applied
-// patch.
+// Write puts p into the game files in place of any applied patch, in one
+// step: the game files never go without a patch in between.
 func Write(p *wadalign.Patch) error {
 	if GameRunning() {
 		return ErrGameRunning
-	}
-	if err := Restore(); err != nil {
-		return err
 	}
 	if err := startup.EnableRestore(); err != nil {
 		wadalign.Logf("WadAlign: no restore at next logon: %v", err)
