@@ -1,4 +1,7 @@
-- Auto accept, bench swap, auto pick/ban, availability status and random skin now work even when Ame is not running
-- These settings are now saved in the League client, so changes made while Ame is closed are no longer lost
-- Random skin only picks skins you own while Ame is not running
-- Settings that need Ame are greyed out while it is not running, with a note explaining why
+- Skins work again: Ame now applies them itself, without the separate patcher it used before
+- Skins are put in place during champ select, so the game loads with them right away
+- The game files are put back to normal after every game, dodge or when Ame closes
+- If Ame closes unexpectedly during a game, the files are put back the next time Ame starts or the next time you sign in to Windows
+- Fixed Zed's shadow not using the chosen skin
+- Uninstalling Ame now puts the game files back before removing it
+- Removed the map preparation setting, which is no longer needed
