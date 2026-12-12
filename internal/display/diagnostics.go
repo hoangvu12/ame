@@ -19,7 +19,7 @@ func launchDiagnostic(msg string) bool {
 	if strings.HasPrefix(msg, "Preparation ") || strings.HasPrefix(msg, "Process suspend unavailable") {
 		return true
 	}
-	for _, prefix := range []string{"Session:", "Apply:", "Prefetch:", "[Suspend]", "[Resume]", "Unstuck:", "Mod-tools:", "LTK:", "LTK build:", "LTK host", "LTK output:", "Game detected", "Game suspended", "Game released", "Apply finished", "Suspend ", "Suspender ", "Safety timeout", "Failed to create suspender", "Failed to suspend game", "Skin ready (prebuilt", "Client connected", "Client disconnected"} {
+	for _, prefix := range []string{"Session:", "Apply:", "Prefetch:", "[Suspend]", "[Resume]", "Unstuck:", "WadAlign:", "Game detected", "Game suspended", "Game released", "Apply finished", "Suspend ", "Suspender ", "Safety timeout", "Failed to create suspender", "Failed to suspend game", "Skin ready (prebuilt", "Client connected", "Client disconnected"} {
 		if strings.HasPrefix(msg, prefix) {
 			return true
 		}

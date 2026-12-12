@@ -5,15 +5,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
-	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/gorilla/websocket"
-	"github.com/hoangvu12/ame/internal/config"
 	"github.com/hoangvu12/ame/internal/display"
 	"github.com/hoangvu12/ame/internal/skin"
 )
@@ -168,41 +165,6 @@ func (rs *RoomState) copyTeammates() []Member {
 	return teammates
 }
 
-// GetAllModNames returns a slash-separated mod directory name list for mkoverlay --mods.
-// mod-tools expects slash-separated names (e.g. "skin_1/skin_2/skin_3").
-// It includes the user's own skin and all teammate skins that exist in ModsDir.
-func (rs *RoomState) GetAllModNames(ownSkinID string) string {
-	names := []string{}
-	seen := map[string]bool{}
-	if ownSkinID != "" && ownSkinID != "0" {
-		names = append(names, fmt.Sprintf("skin_%s", ownSkinID))
-		seen[ownSkinID] = true
-	}
-
-	for _, tm := range rs.copyTeammates() {
-		sid := tm.SkinInfo.SkinID
-		if sid == "" || seen[sid] {
-			continue
-		}
-		modDir := filepath.Join(config.ModsDir, fmt.Sprintf("skin_%s", sid))
-		if _, err := os.Stat(modDir); err == nil {
-			names = append(names, fmt.Sprintf("skin_%s", sid))
-			seen[sid] = true
-		}
-	}
-
-	return strings.Join(names, "/")
-}
-
-// BuiltTeammateSkinCount returns the number of unique teammate skins available for overlays.
-func (rs *RoomState) BuiltTeammateSkinCount() int {
-	modNames := rs.GetAllModNames("")
-	if modNames == "" {
-		return 0
-	}
-	return len(strings.Split(modNames, "/"))
-}
-
 // ComputeModKey returns a sorted, deduplicated, comma-separated skin ID list
 // for cache-keying the prebuilt overlay.
 func (rs *RoomState) ComputeModKey(ownSkinID string) string {
@@ -224,67 +186,46 @@ func (rs *RoomState) ComputeModKey(ownSkinID string) string {
 	return strings.Join(ids, ",")
 }
 
-// ComputeBuiltModKey returns a sorted, comma-separated skin ID list containing only
-// the own skin and teammate skins whose mod directories actually exist in ModsDir.
-// Use this (instead of ComputeModKey) when recording what was actually built into the overlay.
-func (rs *RoomState) ComputeBuiltModKey(ownSkinID string) string {
-	ids := []string{}
-	seen := map[string]bool{}
-	if ownSkinID != "" && ownSkinID != "0" {
-		ids = append(ids, ownSkinID)
-		seen[ownSkinID] = true
-	}
+// TeammatePackages returns the skin package of each teammate skin other
+// than ownSkinID, downloading the ones not cached yet. A skin that cannot
+// be downloaded is left out.
+func (rs *RoomState) TeammatePackages(ownSkinID string) []string {
+	var skins []SkinInfo
+	seen := map[string]bool{ownSkinID: true}
 	for _, tm := range rs.copyTeammates() {
-		sid := tm.SkinInfo.SkinID
-		if sid == "" || seen[sid] {
+		si := tm.SkinInfo
+		if si.SkinID == "" || si.SkinID == "0" || seen[si.SkinID] {
 			continue
 		}
-		modDir := filepath.Join(config.ModsDir, fmt.Sprintf("skin_%s", sid))
-		if _, err := os.Stat(modDir); err == nil {
-			ids = append(ids, sid)
-			seen[sid] = true
-		}
+		seen[si.SkinID] = true
+		skins = append(skins, si)
 	}
-	sort.Strings(ids)
-	return strings.Join(ids, ",")
-}
-
-// DownloadTeammateSkins downloads all teammate skins that are not yet cached.
-// It also extracts them into ModsDir for overlay building.
-func (rs *RoomState) DownloadTeammateSkins() {
-	teammates := rs.GetTeammates()
+	paths := make([]string, len(skins))
 	var wg sync.WaitGroup
-
-	for _, tm := range teammates {
-		info := tm.SkinInfo
-		if info.SkinID == "" {
-			continue
-		}
-		modDir := filepath.Join(config.ModsDir, fmt.Sprintf("skin_%s", info.SkinID))
-
+	for i, si := range skins {
 		wg.Add(1)
-		go func(si SkinInfo) {
+		go func(i int, si SkinInfo) {
 			defer wg.Done()
-			zipPath := skin.GetValidCachedPath(si.ChampionID, si.SkinID, si.BaseSkinID)
-			if zipPath == "" {
+			path := skin.GetValidCachedPath(si.ChampionID, si.SkinID, si.BaseSkinID)
+			if path == "" {
 				downloaded, err := skin.Download(si.ChampionID, si.SkinID, si.BaseSkinID)
 				if err != nil {
 					display.Log(fmt.Sprintf("! Teammate skin unavailable: %s", si.SkinName))
 					return
 				}
-				zipPath = downloaded
+				path = downloaded
 			}
-
-			os.MkdirAll(modDir, os.ModePerm)
-			if err := skin.ExtractPackage(zipPath, modDir); err != nil {
-				display.Log(fmt.Sprintf("! Failed to extract teammate skin: %s", si.SkinName))
-				return
-			}
-			display.Log(fmt.Sprintf("Teammate skin ready: %s", si.SkinName))
-		}(info)
+			paths[i] = path
+		}(i, si)
 	}
-
 	wg.Wait()
+	var packages []string
+	for _, path := range paths {
+		if path != "" {
+			packages = append(packages, path)
+		}
+	}
+	return packages
 }
 
 // connectAndRun connects the WS, sends join, runs readLoop, and auto-reconnects on drop.

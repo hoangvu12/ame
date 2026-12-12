@@ -16,13 +16,9 @@ func TestDiagnosticZIPPrivacyAndBounds(t *testing.T) {
 	dir := filepath.Join(root, "ame", "logs")
 	os.MkdirAll(dir, 0700)
 	os.WriteFile(filepath.Join(dir, "launch.jsonl"), []byte(strings.Repeat("x", diagnosticFileCap)+"\npassword=secret token=private C:/Users/Alice/game https://user:pass@example.org\n"), 0600)
+	os.WriteFile(filepath.Join(dir, "launch.jsonl.1"), []byte("Bearer abc123 /home/alice/game"), 0600)
 	os.WriteFile(filepath.Join(dir, "settings.json"), []byte("never bundle"), 0600)
-	manager := filepath.Join(root, "dev.leaguetoolkit.manager", "logs")
-	os.MkdirAll(manager, 0700)
-	for _, name := range []string{"a.log", "b.log", "c.log", "d.log", "settings.json"} {
-		os.WriteFile(filepath.Join(manager, name), []byte("Bearer abc123 /home/alice/game"), 0600)
-	}
-	data, err := buildDiagnosticZIP(root, "", "test-version")
+	data, err := buildDiagnosticZIP(root, "test-version")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -30,7 +26,7 @@ func TestDiagnosticZIPPrivacyAndBounds(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(zr.File) != 5 {
+	if len(zr.File) != 3 {
 		t.Fatalf("entries: %d", len(zr.File))
 	}
 	for _, f := range zr.File {
@@ -65,7 +61,7 @@ func TestDiagnosticDownloadRoute(t *testing.T) {
 }
 
 func TestDiagnosticZIPMissing(t *testing.T) {
-	data, err := buildDiagnosticZIP("", "", "v1")
+	data, err := buildDiagnosticZIP("", "v1")
 	if err != nil {
 		t.Fatal(err)
 	}

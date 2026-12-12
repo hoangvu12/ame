@@ -25,12 +25,12 @@ import (
 	"github.com/hoangvu12/ame/internal/game"
 	"github.com/hoangvu12/ame/internal/httpproxy"
 	"github.com/hoangvu12/ame/internal/lcu"
-	"github.com/hoangvu12/ame/internal/ltk"
-	"github.com/hoangvu12/ame/internal/modtools"
 	"github.com/hoangvu12/ame/internal/roomparty"
 	"github.com/hoangvu12/ame/internal/setup"
 	"github.com/hoangvu12/ame/internal/skin"
 	"github.com/hoangvu12/ame/internal/startup"
+	"github.com/hoangvu12/ame/internal/wadalign"
+	"github.com/hoangvu12/ame/internal/wadpatch"
 )
 
 // ApplyMessage represents an apply skin request
@@ -226,16 +226,16 @@ var lastBaseSkinID string
 var lastChampionName string
 var lastSkinName string
 var lastChromaName string
-var preparationInvalid atomic.Bool
 
-var lastModKey string
+var appliedKey string
 var stateMu sync.Mutex
 
-// Prebuild state — tracks overlay pre-built during champion select
-var overlayBuildMu sync.Mutex
-var prebuiltModKey string
+var (
+	builtPatch     *wadalign.Patch
+	builtKey       string
+	builtTeammates int
+)
 
-// Serialize preparation and runtime replacement across prefetch, apply and cleanup.
 var skinPreparationMu sync.Mutex
 var selectionRevision atomic.Uint64
 
@@ -285,9 +285,14 @@ func handleUninstall(conn *websocket.Conn) {
 	// Remove startup scheduled task
 	startup.Disable()
 
-	// Clean up overlay state and kill mod-tools
 	HandleCleanup()
-	ltk.RemoveMapCopies()
+	if patchApplied() {
+		display.Log("Uninstall: waiting for League's game to end to restore the game files")
+		for gameRunning() {
+			time.Sleep(patchWatchPoll)
+		}
+		HandleCleanup()
+	}
 
 	// Kill Pengu Loader process
 	kill := exec.Command("taskkill", "/F", "/IM", "Pengu Loader.exe")
@@ -301,10 +306,7 @@ func handleUninstall(conn *websocket.Conn) {
 	}
 
 	// Remove ame subdirectories we can delete now
-	os.RemoveAll(config.ToolsDir)
 	os.RemoveAll(config.SkinsDir)
-	custommods.CleanModsDir()
-	removeOverlayState(config.OverlayDir)
 	os.RemoveAll(config.CustomModsDir)
 
 	// Schedule deletion of ame directory after process exits.
@@ -340,248 +342,142 @@ func customModKey() string {
 	return "cm:" + strings.Join(ids, ",")
 }
 
-// handleApply handles skin apply request
+func selectionKey(skinID string) string {
+	key := skinID
+	if roomState.IsActive() {
+		key = roomState.ComputeModKey(skinID)
+	}
+	if cmk := customModKey(); cmk != "" {
+		key += ";" + cmk
+	}
+	return skin.OverlayKey(key)
+}
+
+func isSkin(skinID string) bool {
+	return skinID != "" && skinID != "0"
+}
+
+func buildSelection(championID, skinID, baseSkinID string, cancelled func() bool) error {
+	gameDir := game.FindGameDir()
+	if gameDir == "" {
+		return errors.New("League of Legends Game directory not found")
+	}
+	var packages []string
+	own := ""
+	if isSkin(skinID) {
+		own = skin.GetValidCachedPath(championID, skinID, baseSkinID)
+		if own == "" {
+			downloaded, err := skin.Download(championID, skinID, baseSkinID)
+			if err != nil {
+				return fmt.Errorf("could not prepare skin: %w", err)
+			}
+			own = downloaded
+		}
+		packages = append(packages, own)
+	}
+	var teammates []string
+	if roomState.IsActive() {
+		teammates = roomState.TeammatePackages(skinID)
+		packages = append(packages, teammates...)
+	}
+	for _, mod := range config.GetEnabledCustomMods() {
+		packages = append(packages, filepath.Join(config.CustomModsDir, mod.ID))
+	}
+	mapID, _ := gameMapID()
+	display.Log(fmt.Sprintf("WadAlign: building %d package(s), map %d", len(packages), mapID))
+	p, leftOut, err := buildPatch(gameDir, mapID, packages, cancelled)
+	if reason, ok := leftOut[own]; ok && own != "" {
+		return fmt.Errorf("this skin does not fit the game files: %w", reason)
+	}
+	if err != nil {
+		return err
+	}
+	builtPatch, builtKey, builtTeammates = p, selectionKey(skinID), 0
+	for _, t := range teammates {
+		if _, out := leftOut[t]; !out {
+			builtTeammates++
+		}
+	}
+	return nil
+}
+
+func armSelection(championID, skinID, baseSkinID string, cancelled func() bool) (string, error) {
+	if builtPatch == nil || builtKey != selectionKey(skinID) {
+		if err := buildSelection(championID, skinID, baseSkinID, cancelled); err != nil {
+			return "", err
+		}
+	}
+	if err := writePatch(builtPatch); err != nil {
+		builtPatch = nil
+		return "", err
+	}
+	watchPatch()
+	return builtKey, nil
+}
+
+func recordSelection(key, championID, skinID, baseSkinID, championName, skinName, chromaName string) {
+	stateMu.Lock()
+	lastChampionID, lastSkinID, lastBaseSkinID = championID, skinID, baseSkinID
+	lastChampionName, lastSkinName, lastChromaName = championName, skinName, chromaName
+	appliedKey = key
+	stateMu.Unlock()
+	setPreparedChampion(championID, isSkin(skinID))
+	display.SetSkin(skinName, chromaName)
+	display.SetOverlayKey("display.value.overlay_active", nil)
+}
+
+func selectionApplied(key string) bool {
+	stateMu.Lock()
+	defer stateMu.Unlock()
+	return appliedKey == key && patchApplied()
+}
+
 func handleApply(conn *websocket.Conn, championID, skinID, baseSkinID, championName, skinName, chromaName string) {
 	skinPreparationMu.Lock()
 	defer skinPreparationMu.Unlock()
-	if preparationInvalid.Swap(false) {
-		stateMu.Lock()
-		lastModKey = ""
-		stateMu.Unlock()
-		prebuiltModKey = ""
-	}
 	started := time.Now()
 	display.Log(fmt.Sprintf("Apply: begin champion=%s skin=%s sharing=%v", championID, skinID, roomState.IsActive()))
 	defer func() {
 		display.Log(fmt.Sprintf("Apply: handler returned duration_ms=%d", time.Since(started).Milliseconds()))
 	}()
-	hasSkin := skinID != "" && skinID != "0"
-	enabledCustomMods := config.GetEnabledCustomMods()
-	hasCustomMods := len(enabledCustomMods) > 0
+	hasSkin := isSkin(skinID)
+	hasCustomMods := len(config.GetEnabledCustomMods()) > 0
 	hasTeammateSkins := roomState.IsActive() && roomState.HasTeammateSkins()
 
-	// Nothing to apply: default skin with no auxiliary mods.
 	if !hasSkin && !hasCustomMods && !hasTeammateSkins {
 		sendStatus(conn, "noop", "Nothing to apply")
 		return
 	}
 
-	// Compute mod key early: includes own skin + teammate skins + custom mods if active
-	currentModKey := skinID
-	if roomState.IsActive() {
-		currentModKey = roomState.ComputeModKey(skinID)
-	}
-	if cmk := customModKey(); cmk != "" {
-		currentModKey += ";" + cmk
-	}
-
-	// If runoverlay is already running for this exact mod set, skip — nothing to do
-	stateMu.Lock()
-	alreadyActive := !preparationInvalid.Load() && ltk.Ready() && modtools.IsRunning() && lastModKey == skin.OverlayKey(currentModKey)
-	display.Log(fmt.Sprintf("Apply: modKey=%s lastModKey=%s running=%v alreadyActive=%v", currentModKey, lastModKey, modtools.IsRunning(), alreadyActive))
-	stateMu.Unlock()
-	if alreadyActive {
-		if failure := ltk.Failure(); failure != "" {
-			sendStatus(conn, "error", "Skin runtime could not overlay this game. Start a fresh match after selecting the skin.")
-			return
-		}
+	key := selectionKey(skinID)
+	if selectionApplied(key) {
 		display.SetSkin(skinName, chromaName)
 		display.SetOverlayKey("display.value.overlay_active", nil)
-		display.Log("Apply: reusing runtime armed during champion select")
+		display.Log(fmt.Sprintf("Apply: the patch for %s is already in the game files", key))
 		sendStatus(conn, "ready", "Skin prepared for the match")
 		return
 	}
 
-	// Too late to change what the manager holds for this match (League
-	// runs, or champion select has less time left than this PC's rebuild):
-	// decided before any download or build, and again before the edit.
 	if verdict, reason := lateChange(championID, hasSkin); verdict != changeAllowed {
 		reportBlockedChange(conn, "Apply", verdict, reason)
 		return
 	}
 
-	// Find game directory
-	gameDir := game.FindGameDir()
-	if gameDir == "" {
-		sendStatus(conn, "error", "League of Legends Game directory not found")
-		return
-	}
-
-	// Check mod-tools exists
-	if !modtools.Exists() {
-		sendStatus(conn, "error", "Skin runtime unavailable. Please restart ame.")
-		return
-	}
-
-	// Download skin if not default
-	display.Log("Apply: preparing own skin")
-	resumeScanner, err := ltk.BeginPreparation(config.OverlayDir)
-	if err != nil {
-		sendStatus(conn, "error", fmt.Sprintf("Could not prepare skin runtime: %v", err))
-		return
-	}
-	defer func() {
-		if err := resumeScanner(); err != nil {
-			display.Log("Preparation scanner release failed: " + err.Error())
-		}
-	}()
-	var zipPath string
-	if hasSkin {
-		zipPath = skin.GetValidCachedPath(championID, skinID, baseSkinID)
-		if zipPath == "" {
-			downloaded, err := skin.Download(championID, skinID, baseSkinID)
-			if err != nil {
-				sendStatus(conn, "error", fmt.Sprintf("Could not prepare skin: %v", err))
-				return
-			}
-			zipPath = downloaded
-		}
-	}
-
-	// Build overlay (or reuse pre-built one from prefetch).
-	display.Log("Apply: waiting for overlay build lock")
-	overlayBuildMu.Lock()
-	display.Log("Apply: acquired overlay build lock")
-
-	teammateSkinCount := 0
-	if roomState.IsActive() {
-		display.Log(fmt.Sprintf("Apply: room party active, mod key: %s", currentModKey))
-	} else {
-		display.Log("Apply: room party inactive, own skin only")
-	}
-
-	prebuilt := !preparationInvalid.Load() && ltk.Ready() && prebuiltModKey == skin.OverlayKey(currentModKey)
-	if prebuilt {
-		// The prebuilt overlay is the published skin package: the manager
-		// builds its own overlay from it when Start installs it.
-		if !skinPackageReady(config.OverlayDir + ".fantome") {
-			prebuilt = false
-		}
-	}
-	if prebuilt {
-		display.Log("Apply: using prebuilt overlay")
-		prebuiltModKey = ""
-		// Count teammate skins from the mod key
-		teammateSkinCount = strings.Count(currentModKey, ",")
-	} else {
-		prebuiltModKey = ""
-		if err := refreshModsDir(config.ModsDir, skinID, zipPath); err != nil {
-			overlayBuildMu.Unlock()
-			sendStatus(conn, "error", "Failed to extract skin archive")
-			return
-		}
-
-		// Download and extract teammate skins if room party is active
-		if roomState.IsActive() {
-			display.Log("Apply: preparing teammate skins")
-			roomState.DownloadTeammateSkins()
-			display.Log("Apply: teammate preparation finished")
-		}
-
-		// Create junctions for enabled custom mods
-		customModNames := custommods.SetupCustomModJunctions()
-
-		// Build mod list: own skin + teammate skins + custom mods
-		var modName string
-		if roomState.IsActive() {
-			modName = roomState.GetAllModNames(skinID)
-		} else if hasSkin {
-			modName = fmt.Sprintf("skin_%s", skinID)
-		}
-		// Append custom mod names (highest priority — last in list)
-		if len(customModNames) > 0 {
-			if modName != "" {
-				modName += "/" + strings.Join(customModNames, "/")
-			} else {
-				modName = strings.Join(customModNames, "/")
-			}
-		}
-
-		display.Log(fmt.Sprintf("Apply: building skin package with mods: %s", modName))
-		teammateSkinCount = strings.Count(modName, "/")
-		if hasCustomMods {
-			teammateSkinCount -= len(customModNames)
-			if !hasSkin {
-				teammateSkinCount = 0
-			}
-		}
-
-		success, exitCode := modtools.RunMkOverlay(config.ModsDir, config.OverlayDir, gameDir, modName)
-
-		if !success {
-			overlayBuildMu.Unlock()
-			sendStatus(conn, "error", fmt.Sprintf("Failed to apply skin (code %d)", exitCode))
-			return
-		}
-	}
-	overlayBuildMu.Unlock()
-	if roomState.IsActive() {
-		teammateSkinCount = roomState.BuiltTeammateSkinCount()
-	}
-
-	// The last look before the manager's library changes: downloads and the
-	// package build may have taken seconds.
-	if verdict, reason := lateChange(championID, hasSkin); verdict != changeAllowed {
-		reportBlockedChange(conn, "Apply", verdict, reason)
-		return
-	}
-
-	// Hand the package to the manager (its patcher hooks the game when it
-	// finds it)
-	err = startRuntime(config.OverlayDir)
-	if errors.Is(err, ltk.ErrGameRunning) {
+	key, err := armSelection(championID, skinID, baseSkinID, nil)
+	if errors.Is(err, wadpatch.ErrGameRunning) {
 		verdict, reason := lateChange(championID, hasSkin)
 		reportBlockedChange(conn, "Apply", verdict, reason)
 		return
 	}
-	setPreparedChampion(championID, hasSkin)
 	if err != nil {
-		preparationInvalid.Store(true)
-		stateMu.Lock()
-		lastModKey = ""
-		stateMu.Unlock()
-		prebuiltModKey = ""
-		if errors.Is(err, ltk.ErrRebuildPending) {
-			sendStatus(conn, "error", "Skins are still being prepared (this PC rebuilds them slowly). They apply this match only if that finishes before the game starts.")
-			return
-		}
-		sendStatus(conn, "error", fmt.Sprintf("Failed to start overlay: %v", err))
+		sendStatus(conn, "error", fmt.Sprintf("Failed to apply skin: %v", err))
 		return
 	}
+	recordSelection(key, championID, skinID, baseSkinID, championName, skinName, chromaName)
+	display.Log(fmt.Sprintf("Apply: patch for %s written", key))
 
-	// Track last applied state — use the actual built key, not the theoretical one,
-	// so that a later apply with new teammates isn't short-circuited.
-	actualModKey := skinID
-	if roomState.IsActive() {
-		actualModKey = roomState.ComputeBuiltModKey(skinID)
-		// Fallback: if teammates were part of the requested mod key but
-		// ComputeBuiltModKey didn't pick them up (e.g., timing/race), store the
-		// requested key so we don't thrash with redundant rebuilds.
-		if strings.Contains(currentModKey, ",") && !strings.Contains(actualModKey, ",") {
-			actualModKey = currentModKey
-		}
-	}
-	if cmk := customModKey(); cmk != "" {
-		actualModKey += ";" + cmk
-	}
-	stateMu.Lock()
-	lastChampionID = championID
-	lastSkinID = skinID
-	lastBaseSkinID = baseSkinID
-	lastChampionName = championName
-	lastSkinName = skinName
-	lastChromaName = chromaName
-	lastModKey = skin.OverlayKey(actualModKey)
-	stateMu.Unlock()
-	display.Log(fmt.Sprintf("Apply: stored lastModKey=%s (wanted=%s)", actualModKey, currentModKey))
-
-	display.SetSkin(skinName, chromaName)
-	display.SetOverlayKey("display.value.overlay_active", nil)
-
-	// "Prepared": the manager scans with the set. Only the patcher DLL's
-	// verdict on the game (logged as "LTK: overlay verdict") confirms skins.
-	if teammateSkinCount > 0 {
-		sendStatus(conn, "ready", fmt.Sprintf("Skin prepared for the match (+%d teammate skins)", teammateSkinCount))
+	if builtTeammates > 0 {
+		sendStatus(conn, "ready", fmt.Sprintf("Skin prepared for the match (+%d teammate skins)", builtTeammates))
 	} else if !hasSkin && hasCustomMods {
 		sendStatus(conn, "ready", "Custom mods prepared for the match")
 	} else {
@@ -589,212 +485,81 @@ func handleApply(conn *websocket.Conn, championID, skinID, baseSkinID, championN
 	}
 }
 
-// handlePrefetch pre-downloads a skin and pre-builds the overlay during champion select
 func handlePrefetch(conn *websocket.Conn, championID, skinID, baseSkinID, championName, skinName, chromaName string, revision uint64) {
 	skinPreparationMu.Lock()
 	defer skinPreparationMu.Unlock()
-	if preparationInvalid.Swap(false) {
-		stateMu.Lock()
-		lastModKey = ""
-		stateMu.Unlock()
-		prebuiltModKey = ""
-	}
-	if revision != selectionRevision.Load() {
+	superseded := func() bool { return revision != selectionRevision.Load() }
+	if superseded() {
 		display.Log("Prefetch: skipped superseded queued selection")
 		return
 	}
-	hasSkin := skinID != "" && skinID != "0"
+	hasSkin := isSkin(skinID)
 	hasCustomMods := len(config.GetEnabledCustomMods()) > 0
 	hasTeammateSkins := roomState.IsActive() && roomState.HasTeammateSkins()
 
-	// Nothing to prefetch: disarm a previous selection before a game starts.
-	// Never while League runs: stopping the patcher cannot take skins out of
-	// a match that loaded them. The manager stays for the next selection.
 	if !hasSkin && !hasCustomMods && !hasTeammateSkins {
-		if patcherWaiting() && !gameRunning() {
-			disarmRuntime()
-			stateMu.Lock()
-			lastModKey = ""
-			stateMu.Unlock()
-		}
+		takeOutPatch()
+		stateMu.Lock()
+		appliedKey = ""
+		stateMu.Unlock()
 		return
 	}
 
-	// Too late to change what the manager holds for this match: decided
-	// before any download or build, and again before the edit.
+	key := selectionKey(skinID)
+	if selectionApplied(key) {
+		display.Log(fmt.Sprintf("Prefetch: skipped, the patch for %s is already in the game files", key))
+		return
+	}
+
 	if verdict, reason := lateChange(championID, hasSkin); verdict != changeAllowed {
 		reportBlockedChange(conn, "Prefetch", verdict, reason)
 		return
 	}
 
-	resumeScanner, err := ltk.BeginPreparation(config.OverlayDir)
-	if err != nil {
-		display.Log("Prefetch: cannot prepare scanner: " + err.Error())
+	key, err := armSelection(championID, skinID, baseSkinID, superseded)
+	switch {
+	case errors.Is(err, wadalign.ErrCancelled):
+		display.Log("Prefetch: superseded during the build")
 		return
-	}
-	defer func() {
-		if err := resumeScanner(); err != nil {
-			display.Log("Preparation scanner release failed: " + err.Error())
-		}
-	}()
-
-	// Download skin if not default
-	var zipPath string
-	if hasSkin {
-		zipPath = skin.GetValidCachedPath(championID, skinID, baseSkinID)
-		if zipPath == "" {
-			downloaded, err := skin.Download(championID, skinID, baseSkinID)
-			if err != nil {
-				return
-			}
-			zipPath = downloaded
-		}
-	}
-
-	if revision != selectionRevision.Load() {
-		display.Log("Prefetch: superseded during generation; keeping hold for queued selection")
-		return
-	}
-
-	// Find game directory for mkoverlay
-	gameDir := game.FindGameDir()
-	if gameDir == "" {
-		return
-	}
-
-	if !modtools.Exists() {
-		return
-	}
-
-	// Build overlay so handleApply can skip this step
-	overlayBuildMu.Lock()
-	defer overlayBuildMu.Unlock()
-
-	// Compute mod key for cache comparison
-	currentModKey := skinID
-	if roomState.IsActive() {
-		currentModKey = roomState.ComputeModKey(skinID)
-	}
-	if cmk := customModKey(); cmk != "" {
-		currentModKey += ";" + cmk
-	}
-
-	// Skip if already pre-built for this exact set of skins
-	if !preparationInvalid.Load() && ltk.Ready() && prebuiltModKey == skin.OverlayKey(currentModKey) && modtools.IsRunning() {
-		display.Log(fmt.Sprintf("Prefetch: skipped (already built), modKey=%s", currentModKey))
-		return
-	}
-	display.Log(fmt.Sprintf("Prefetch: modKey=%s (was %s), roomActive=%v", currentModKey, prebuiltModKey, roomState.IsActive()))
-
-	if err := refreshModsDir(config.ModsDir, skinID, zipPath); err != nil {
-		display.Log("Prefetch: skin extraction failed: " + err.Error())
-		return
-	}
-
-	// Download and extract teammate skins if room party is active
-	if roomState.IsActive() {
-		roomState.DownloadTeammateSkins()
-	}
-
-	// Create junctions for enabled custom mods
-	customModNames := custommods.SetupCustomModJunctions()
-
-	// Build mod list: own skin + teammate skins + custom mods
-	var modName string
-	if roomState.IsActive() {
-		modName = roomState.GetAllModNames(skinID)
-	} else if hasSkin {
-		modName = fmt.Sprintf("skin_%s", skinID)
-	}
-	if len(customModNames) > 0 {
-		if modName != "" {
-			modName += "/" + strings.Join(customModNames, "/")
-		} else {
-			modName = strings.Join(customModNames, "/")
-		}
-	}
-
-	display.Log(fmt.Sprintf("Prefetch: building skin package with mods: %s", modName))
-
-	success, exitCode := modtools.RunMkOverlay(config.ModsDir, config.OverlayDir, gameDir, modName)
-	if !success {
-		display.Log(fmt.Sprintf("Prefetch: mkoverlay failed (code %d)", exitCode))
-		return
-	}
-
-	// Record what was actually built
-	builtKey := skinID
-	if roomState.IsActive() {
-		builtKey = roomState.ComputeBuiltModKey(skinID)
-	}
-	if cmk := customModKey(); cmk != "" {
-		builtKey += ";" + cmk
-	}
-	builtKey = skin.OverlayKey(builtKey)
-
-	// The last look before the manager's library changes. A kept set leaves
-	// the bookkeeping on the armed set: only a package the manager accepted
-	// becomes the prebuilt one.
-	if verdict, reason := lateChange(championID, hasSkin); verdict != changeAllowed {
-		reportBlockedChange(conn, "Prefetch", verdict, reason)
-		return
-	}
-	err = startRuntime(config.OverlayDir)
-	if errors.Is(err, ltk.ErrGameRunning) {
+	case errors.Is(err, wadpatch.ErrGameRunning):
 		verdict, reason := lateChange(championID, hasSkin)
 		reportBlockedChange(conn, "Prefetch", verdict, reason)
 		return
-	}
-	setPreparedChampion(championID, hasSkin)
-	if err != nil {
-		preparationInvalid.Store(true)
-		stateMu.Lock()
-		lastModKey = ""
-		stateMu.Unlock()
-		prebuiltModKey = ""
-		if errors.Is(err, ltk.ErrRebuildPending) {
-			display.Log("Prefetch: the manager is still rebuilding this skin set; it is armed only if the rebuild ends before League starts")
-			return
-		}
-		display.Log(fmt.Sprintf("Prefetch: runtime startup failed: %v", err))
+	case err != nil:
+		display.Log("Prefetch: " + err.Error())
 		return
 	}
-	prebuiltModKey = builtKey
-	stateMu.Lock()
-	lastModKey = prebuiltModKey
-	lastChampionID, lastSkinID, lastBaseSkinID = championID, skinID, baseSkinID
-	lastChampionName, lastSkinName, lastChromaName = championName, skinName, chromaName
-	stateMu.Unlock()
-	display.Log("Prefetch: runtime scanner started for prepared overlay")
-	display.Log(fmt.Sprintf("Skin ready (prebuilt key: %s)", prebuiltModKey))
+	recordSelection(key, championID, skinID, baseSkinID, championName, skinName, chromaName)
+	display.Log(fmt.Sprintf("Prefetch: patch for %s written", key))
 }
 
-// HandleCleanup stops the skin runtime, manager included, and forgets the
-// prepared selection. It is unconditional: uninstall, the stuck-game button
-// and shutting ame down call it directly. The plugin's cleanup message goes
-// through handleCleanupRequest, which declines while League runs and only
-// disarms the patcher.
+func takeOutPatch() {
+	if !patchApplied() {
+		return
+	}
+	err := restorePatch()
+	switch {
+	case err == nil:
+		display.Log("WadAlign: restored the game files")
+	case errors.Is(err, wadpatch.ErrGameRunning):
+		display.Log("WadAlign: League is running; the game files are restored when it ends")
+		watchPatch()
+	case errors.Is(err, wadalign.ErrRecordLost):
+		display.Log("WadAlign: " + err.Error())
+		broadcastStatus("error", "ame lost the record of the game files it changed. Repair League in the Riot Client.")
+	default:
+		display.Log("WadAlign: restoring the game files: " + err.Error())
+		watchPatch()
+	}
+}
+
+// HandleCleanup takes the patch out of the game files and forgets the
+// selection. While League's game runs the patch stays until the game ends.
 func HandleCleanup() {
-	resetSelection(stopRuntime)
-}
-
-// resetSelection runs stop (a full stop or a disarm) and forgets the
-// prepared selection.
-func resetSelection(stop func()) {
 	skinPreparationMu.Lock()
 	defer skinPreparationMu.Unlock()
-	if preparationInvalid.Swap(false) {
-		stateMu.Lock()
-		lastModKey = ""
-		stateMu.Unlock()
-		prebuiltModKey = ""
-	}
-	stop()
-	removeOverlayState(config.OverlayDir)
-
-	overlayBuildMu.Lock()
-	prebuiltModKey = ""
-	overlayBuildMu.Unlock()
+	takeOutPatch()
+	builtPatch, builtKey, builtTeammates = nil, "", 0
 
 	stateMu.Lock()
 	lastChampionID = ""
@@ -803,7 +568,7 @@ func resetSelection(stop func()) {
 	lastChampionName = ""
 	lastSkinName = ""
 	lastChromaName = ""
-	lastModKey = ""
+	appliedKey = ""
 	preparedChampionID, preparedOwnSkin = "", false
 	stateMu.Unlock()
 
@@ -811,9 +576,6 @@ func resetSelection(stop func()) {
 	display.SetOverlayKey("display.value.overlay_inactive", nil)
 }
 
-// handleUnstuck ends a stuck game at the user's explicit request (the
-// in-game "I'm stuck" button). ame never pauses the game anymore, so there
-// is nothing to resume first.
 func handleUnstuck(conn *websocket.Conn) {
 	started := time.Now()
 	defer func() {
@@ -828,7 +590,12 @@ func handleUnstuck(conn *websocket.Conn) {
 	kill.SysProcAttr = hiddenAttr
 	killErr := kill.Run()
 
-	// Cleanup overlay state regardless
+	// taskkill returns before the process is gone, and its files stay open
+	// until then.
+	deadline := time.Now().Add(10 * time.Second)
+	for gameRunning() && time.Now().Before(deadline) {
+		time.Sleep(200 * time.Millisecond)
+	}
 	HandleCleanup()
 
 	if killErr != nil {
@@ -862,8 +629,6 @@ func broadcastStatus(status, message string) {
 
 func init() {
 	roomState.OnUpdate = broadcastRoomUpdate
-	ltk.OnOverlayVerdict = reportOverlayVerdict
-	ltk.OnMapPrep = broadcastMapPrep
 }
 
 // handleConnection handles a single WebSocket connection
@@ -889,11 +654,6 @@ func handleConnection(conn *websocket.Conn) {
 	// setup knows to wait rather than showing itself as fully operational.
 	readyMsg, _ := json.Marshal(map[string]interface{}{"type": "ready", "ready": ready.Load()})
 	writeClientMessage(conn, websocket.TextMessage, readyMsg)
-	sendMapPrep(conn)
-	// The League client just started or reloaded, often right after an
-	// update replaced the maps.
-	scheduleMapPrep("client connected", mapPrepClientDelay)
-	warmManagerSoon("client connected")
 
 	for {
 		_, message, err := conn.ReadMessage()
@@ -975,7 +735,6 @@ func handleConnection(conn *websocket.Conn) {
 				"chatAvailability":      s.ChatAvailability,
 				"chatStatusMessage":     s.ChatStatusMessage,
 				"randomSkin":            s.RandomSkin,
-				"mapPrep":               s.MapPrep,
 			}
 			data, _ := json.Marshal(resp)
 			writeClientMessage(conn, websocket.TextMessage, data)
@@ -1098,25 +857,6 @@ func handleConnection(conn *websocket.Conn) {
 				writeClientMessage(conn, websocket.TextMessage, data)
 			}
 
-		case "setMapPrep":
-			var msg BoolSettingMessage
-			if err := json.Unmarshal(message, &msg); err != nil {
-				continue
-			}
-			if err := config.SetMapPrep(msg.Enabled); err != nil {
-				sendStatus(conn, "error", "Failed to save map preparation setting")
-			} else {
-				resp := BoolSettingMessage{Type: "mapPrep", Enabled: msg.Enabled}
-				data, _ := json.Marshal(resp)
-				writeClientMessage(conn, websocket.TextMessage, data)
-				// Off: later sets stop keeping the copies, and the manager
-				// deletes them on its next build. On: prepare them soon.
-				ltk.RefreshMapPrepSetting()
-				if msg.Enabled {
-					scheduleMapPrep("setting enabled", mapPrepStartupDelay)
-				}
-			}
-
 		case "setRandomSkin":
 			var msg RandomSkinMessage
 			if err := json.Unmarshal(message, &msg); err != nil {
@@ -1193,7 +933,7 @@ func handleConnection(conn *websocket.Conn) {
 				ChampionName:  lastChampionName,
 				SkinName:      lastSkinName,
 				ChromaName:    lastChromaName,
-				OverlayActive: modtools.IsRunning() && lastSkinID != "",
+				OverlayActive: patchApplied() && lastSkinID != "",
 			}
 			stateMu.Unlock()
 			data, _ := json.Marshal(state)
@@ -1443,10 +1183,10 @@ var ready atomic.Bool
 func SetReady() {
 	ready.Store(true)
 	broadcastReady()
-	if clientRunning() {
-		warmManagerSoon("startup")
+	if patchApplied() {
+		display.Log("WadAlign: an earlier session left a patch in the game files")
+		go HandleCleanup()
 	}
-	scheduleMapPrep("startup", mapPrepStartupDelay)
 }
 
 // IsReady reports whether gated commands are currently accepted.
@@ -1540,67 +1280,4 @@ func StartServer(port int) error {
 
 	srv := &http.Server{Handler: newMux()}
 	return srv.Serve(ln)
-}
-
-// skinPackageReady reports whether the published skin package for an overlay
-// prefix exists and holds content. The manager's patcher installs this
-// package; the extracted overlay it used to sit beside is no longer built.
-func skinPackageReady(pkg string) bool {
-	info, err := os.Stat(pkg)
-	return err == nil && info.Mode().IsRegular() && info.Size() > 0
-}
-
-// removeOverlayState removes the published overlay artifacts: the legacy
-// overlay directory, the skin package, and any package a failed build left
-// staged.
-func removeOverlayState(overlay string) {
-	os.RemoveAll(overlay)
-	os.Remove(overlay + ".fantome")
-	os.Remove(overlay + ".fantome.new")
-}
-
-// refreshModsDir prunes mod directories the current selection no longer uses
-// and refreshes the own skin's mod directory only when its package bytes
-// changed, so re-applying the same selection costs no re-extraction and no
-// voice-bank relocalization. Teammate mods are refreshed (also digest-gated)
-// by DownloadTeammateSkins right after this runs.
-func refreshModsDir(modsDir, skinID, zipPath string) error {
-	keep := map[string]bool{}
-	hasSkin := skinID != "" && skinID != "0"
-	if hasSkin {
-		keep[fmt.Sprintf("skin_%s", skinID)] = true
-	}
-	if roomState.IsActive() {
-		for _, tm := range roomState.GetTeammates() {
-			if tm.SkinInfo.SkinID != "" && tm.SkinInfo.SkinID != "0" {
-				keep[fmt.Sprintf("skin_%s", tm.SkinInfo.SkinID)] = true
-			}
-		}
-	}
-	for _, mod := range config.GetEnabledCustomMods() {
-		keep["custom_"+mod.ID] = true
-	}
-	entries, err := os.ReadDir(modsDir)
-	if err != nil && !os.IsNotExist(err) {
-		return err
-	}
-	for _, entry := range entries {
-		if keep[entry.Name()] {
-			continue
-		}
-		entryPath := filepath.Join(modsDir, entry.Name())
-		// Junctions (custom mods) unlink without touching their target.
-		if entry.Type()&os.ModeSymlink != 0 {
-			_ = os.Remove(entryPath)
-		} else {
-			_ = os.RemoveAll(entryPath)
-		}
-	}
-	if !hasSkin {
-		return nil
-	}
-	if err := os.MkdirAll(modsDir, os.ModePerm); err != nil {
-		return err
-	}
-	return skin.ExtractPackage(zipPath, filepath.Join(modsDir, fmt.Sprintf("skin_%s", skinID)))
 }

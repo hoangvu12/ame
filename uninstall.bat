@@ -150,6 +150,17 @@ if "!PENGU_EXTERNAL!"=="1" (
     del "!PS_SCRIPT!" >nul 2>&1
 )
 
+if exist "%AME_DIR%\wadalign\applied.json" (
+    echo   %DIM%Restoring League's game files ^(finish any running match first^)...%R%
+    powershell -NoProfile -Command "Start-Process -FilePath '%AME_DIR%\ame_core.exe' -ArgumentList '--restore' -Verb RunAs -Wait"
+    if exist "%AME_DIR%\wadalign\applied.json" (
+        echo   %RED%[ERR]%R% League's game files were not restored. Repair League in the Riot Client.
+    ) else (
+        echo   %GREEN%[OK]%R% Restored League's game files
+    )
+)
+schtasks /delete /tn "ame-restore" /f >nul 2>&1
+
 :: Remove ame directory
 echo   %DIM%Removing ame files...%R%
 if exist "%AME_DIR%" (

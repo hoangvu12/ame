@@ -12,7 +12,6 @@ import (
 	"strings"
 
 	"github.com/hoangvu12/ame/internal/config"
-	"github.com/hoangvu12/ame/internal/ltk"
 	"github.com/hoangvu12/ame/internal/zipname"
 )
 
@@ -228,20 +227,10 @@ func DeactivatePengu() {
 
 // createDirectories creates base directories (not Pengu-related, those are created after detection)
 func createDirectories() {
-	dirs := []string{config.AmeDir, config.ToolsDir, config.SkinsDir, config.ModsDir, config.OverlayDir}
+	dirs := []string{config.AmeDir, config.SkinsDir}
 	for _, dir := range dirs {
 		os.MkdirAll(dir, os.ModePerm)
 	}
-}
-
-// SetupModTools prepares the bundled runtime: immutable, content-addressed
-// files extracted from the embedded bundle. No download is needed.
-func SetupModTools() bool {
-	if _, err := ltk.Prepare(); err != nil {
-		info(err.Error())
-		return false
-	}
-	return true
 }
 
 // setupPenguLoader detects existing installation or downloads Pengu Loader.
@@ -359,26 +348,10 @@ func checkPenguActivation() bool {
 	return true
 }
 
-// SetupLtkManager downloads the LTK Manager the patcher runs as a hidden
-// helper, so the first skin selection does not pay the one-time ~30s
-// delivery. Cached by release marker: later runs cost one release check,
-// and a new manager release updates the cache here, before it is needed.
-// Failures are not fatal — the lazy path at first skin selection retries.
-func SetupLtkManager() {
-	if _, err := ltk.ManagerFetch(); err != nil {
-		info("Skin engine will be downloaded on first use: " + err.Error())
-	}
-}
-
 // RunSetup runs the full setup process (version can be passed for display)
 func RunSetup(config Config) bool {
 	// Create directories
 	createDirectories()
-
-	// Prepare the bundled runtime
-	if !SetupModTools() {
-		return false
-	}
 
 	// Setup Pengu Loader
 	ok, freshInstall := setupPenguLoader(config.PenguURL)
@@ -396,10 +369,6 @@ func RunSetup(config Config) bool {
 			return false
 		}
 	}
-
-	// Download the LTK Manager while the user is still waiting on setup;
-	// the first champion-select pick then starts instantly.
-	SetupLtkManager()
 
 	// Only auto-activate on fresh install
 	if freshInstall {

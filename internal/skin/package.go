@@ -2,15 +2,11 @@ package skin
 
 import (
 	"archive/zip"
-	"crypto/sha256"
 	"fmt"
 	"github.com/hoangvu12/ame/internal/zipname"
 	"io"
-	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
-	"sync"
 )
 
 func validatePackage(path string) error {
@@ -79,40 +75,4 @@ func OverlayKey(selection string) string {
 	}
 	parts[0] = strings.Join(ids, ",")
 	return strings.Join(parts, ";")
-}
-
-var extractMu sync.Mutex
-
-// ExtractPackage refreshes a teammate mod only when its package bytes changed.
-// Publishing a complete directory avoids retaining files from the previous mod.
-func ExtractPackage(archive, dest string) error {
-	extractMu.Lock()
-	defer extractMu.Unlock()
-	data, err := os.ReadFile(archive)
-	if err != nil {
-		return err
-	}
-	id := fmt.Sprintf("%x", sha256.Sum256(data))
-	marker := filepath.Join(dest, ".ame-package")
-	if old, err := os.ReadFile(marker); err == nil && string(old) == id {
-		return nil
-	}
-	if err := os.MkdirAll(filepath.Dir(dest), 0755); err != nil {
-		return err
-	}
-	tmp, err := os.MkdirTemp(filepath.Dir(dest), ".extract-")
-	if err != nil {
-		return err
-	}
-	defer os.RemoveAll(tmp)
-	if err := Extract(archive, tmp); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(tmp, ".ame-package"), []byte(id), 0600); err != nil {
-		return err
-	}
-	if err := os.RemoveAll(dest); err != nil {
-		return err
-	}
-	return os.Rename(tmp, dest)
 }

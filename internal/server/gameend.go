@@ -1,14 +1,5 @@
 package server
 
-// What waits for the League game process to end.
-//
-// The plugin asks for cleanup at the post-game phases, but League's process
-// can still be closing then (22:11:54 on the owner's PC), and a cleanup is
-// declined while it exists. Nothing asked again, so the patcher stayed armed
-// with the finished match's set and the after-game map preparation never
-// ran. An ame started mid-match got no cleanup at all: its plugin had no
-// skins on record to clean up. Both now wait for the game to end here.
-
 import (
 	"sync"
 	"time"
@@ -16,63 +7,64 @@ import (
 	"github.com/hoangvu12/ame/internal/display"
 )
 
-// gameEndPoll is how often the waiter looks for the game process; a
-// variable for tests.
-var gameEndPoll = 2 * time.Second
-
-// gameEndWaitLimit bounds one wait (a long match plus a slow exit).
-const gameEndWaitLimit = 3 * time.Hour
+var patchWatchPoll = 2 * time.Second
 
 var (
-	gameEndMu       sync.Mutex
-	gameEndWaiting  bool
-	gameEndCleanup  bool          // a cleanup was declined during the match
-	gameEndNotified chan struct{} // closed after each finished wait, for tests
+	patchWatchMu   sync.Mutex
+	patchWatching  bool
+	patchWatchDone chan struct{}
 )
 
-// afterGame runs the post-game work once League's process is gone: the
-// declined cleanup when cleanup is set, and the map preparation. One waiter
-// serves every request.
-func afterGame(cleanup bool) {
-	gameEndMu.Lock()
-	if cleanup {
-		gameEndCleanup = true
-	}
-	if gameEndWaiting {
-		gameEndMu.Unlock()
+func watchPatch() {
+	patchWatchMu.Lock()
+	defer patchWatchMu.Unlock()
+	if patchWatching {
 		return
 	}
-	gameEndWaiting = true
-	gameEndMu.Unlock()
-	go waitForGameEnd()
+	patchWatching = true
+	go runPatchWatch(gameRunning())
 }
 
-func waitForGameEnd() {
-	deadline := time.Now().Add(gameEndWaitLimit)
-	for gameRunning() && time.Now().Before(deadline) {
-		time.Sleep(gameEndPoll)
-	}
-	gameEndMu.Lock()
-	cleanup := gameEndCleanup
-	gameEndWaiting, gameEndCleanup = false, false
-	notified := gameEndNotified
-	gameEndMu.Unlock()
-	defer func() {
-		if notified != nil {
-			close(notified)
+func runPatchWatch(sawGame bool) {
+	for {
+		time.Sleep(patchWatchPoll)
+		patchWatchMu.Lock()
+		if !patchApplied() {
+			patchWatching = false
+			if patchWatchDone != nil {
+				close(patchWatchDone)
+				patchWatchDone = nil
+			}
+			patchWatchMu.Unlock()
+			return
 		}
-	}()
-	if gameRunning() {
-		return
-	}
-	if cleanup {
-		// A set armed after the game ended belongs to the next match.
-		if state := preparedState(); state.Armed || state.Pending {
-			display.Log("LTK: League closed; a skin set is already prepared for the next match, so the cleanup declined during the match is dropped")
+		patchWatchMu.Unlock()
+		if gameRunning() {
+			sawGame = true
+			continue
+		}
+		if patchNeeded(sawGame) {
+			continue
+		}
+		if sawGame {
+			display.Log("WadAlign: League closed; restoring the game files")
 		} else {
-			display.Log("LTK: League closed; disarming the patcher (cleanup declined during the match)")
-			resetSelection(disarmRuntime)
+			display.Log("WadAlign: champion select ended without a game; restoring the game files")
 		}
+		HandleCleanup()
 	}
-	scheduleMapPrep("after game", mapPrepPostGame)
+}
+
+func patchNeeded(sawGame bool) bool {
+	phase, err := gameflowPhase()
+	if err != nil {
+		return clientRunning()
+	}
+	switch phase {
+	case "GameStart", "InProgress", "Reconnect":
+		return true
+	case "ChampSelect", "WaitingForStats", "PreEndOfGame", "EndOfGame":
+		return !sawGame
+	}
+	return false
 }

@@ -24,35 +24,24 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.21'
+          go-version-file: go.mod
 
-      - name: Build bundled LTK runtime
-        shell: pwsh
-        run: |
-          # runtime.zip is committed (signed LTK binaries + overlay helper,
-          # hash- and signature-pinned). Rebuild it only when updating the
-          # LTK revision: run tools/ltk-runtime/build.ps1 (needs Rust) and
-          # commit the regenerated bundle.
-          $expected = @{
-            'ltk_patcher_host.exe' = '23fa1aaeda1a0c743da44227f179084e1fb81c7cd262144a3c8604ffc49d3bc1'
-            'ltk_patcher_dll.dll' = '6d419057e6667994ba752ad0fb089b363db98267618644d7f7b6632441a21d74'
-          }
-          Add-Type -AssemblyName System.IO.Compression.FileSystem
-          $zip = [System.IO.Compression.ZipFile]::OpenRead("internal/ltk/assets/runtime.zip")
-          foreach ($name in $expected.Keys) {
-            $entry = $zip.GetEntry($name)
-            if (-not $entry) { throw "LTK bundle missing entry: $name" }
-            $stream = $entry.Open()
-            $sha = [System.Security.Cryptography.SHA256]::Create()
-            $hash = [BitConverter]::ToString($sha.ComputeHash($stream)).Replace("-", "").ToLowerInvariant()
-            $stream.Close()
-            if ($hash -ne $expected[$name]) { throw "Unexpected LTK binary: $name" }
-          }
-          $zip.Dispose()
-          Write-Output "LTK runtime bundle verified."
+      - name: Setup C compiler
+        id: msys2
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: false
+          install: mingw-w64-x86_64-gcc
+
+      - name: Put gcc on PATH
+        shell: bash
+        run: echo "${{ steps.msys2.outputs.msys2-location }}\mingw64\bin" >> "$GITHUB_PATH"
 
       - name: Build server
         shell: bash
+        env:
+          CGO_ENABLED: '1'
         run: |
           mkdir -p dist
           go mod tidy
@@ -78,7 +67,6 @@ jobs:
           3. Open League client to use the skin selector
 
           ## What happens on first run
-          - Installs the bundled LTK runtime
           - Downloads and installs Pengu Loader
           - Installs the ame plugin
           - Asks you to activate Pengu Loader (one-time)

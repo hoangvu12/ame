@@ -118,33 +118,15 @@ func writeTestPackage(t *testing.T, path, entry string) {
 	f.Close()
 }
 
-func TestExtractionReplacesStaleModAndRejectsPartial(t *testing.T) {
-	root := t.TempDir()
-	archive := filepath.Join(root, "skin.fantome")
-	dest := filepath.Join(root, "mod")
-	writeTestPackage(t, archive, "old.wad.client")
+func TestValidatePackageRejectsPartial(t *testing.T) {
+	archive := filepath.Join(t.TempDir(), "skin.fantome")
+	writeTestPackage(t, archive, "skin.wad.client")
 	if err := validatePackage(archive); err != nil {
 		t.Fatal(err)
-	}
-	if err := ExtractPackage(archive, dest); err != nil {
-		t.Fatal(err)
-	}
-	writeTestPackage(t, archive, "new.wad.client")
-	if err := ExtractPackage(archive, dest); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(dest, "WAD", "old.wad.client")); !os.IsNotExist(err) {
-		t.Fatal("stale mod retained")
 	}
 	os.WriteFile(archive, []byte("partial zip"), 0600)
 	if validatePackage(archive) == nil {
 		t.Fatal("partial package accepted")
-	}
-	if ExtractPackage(archive, dest) == nil {
-		t.Fatal("partial extraction accepted")
-	}
-	if _, err := os.Stat(filepath.Join(dest, "WAD", "new.wad.client")); err != nil {
-		t.Fatal("failed extraction destroyed working mod")
 	}
 }
 
@@ -177,22 +159,4 @@ func TestRemoveLocalGenerator(t *testing.T) {
 		t.Fatal("old generator bundles left installed")
 	}
 	RemoveLocalGenerator()
-}
-
-func TestExtractWindowsZIPDirectories(t *testing.T) {
-	root := t.TempDir()
-	path := filepath.Join(root, "bundle.zip")
-	f, _ := os.Create(path)
-	z := zip.NewWriter(f)
-	z.Create(`licenses\`)
-	w, _ := z.Create(`licenses\dependency\LICENSE`)
-	w.Write([]byte("notice"))
-	z.Close()
-	f.Close()
-	if err := Extract(path, filepath.Join(root, "out")); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := os.Stat(filepath.Join(root, "out", "licenses", "dependency", "LICENSE")); err != nil {
-		t.Fatal(err)
-	}
 }

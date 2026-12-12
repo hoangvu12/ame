@@ -122,21 +122,26 @@ func GameflowPhase() (string, error) {
 	return phase, nil
 }
 
-// ChampSelectTimer is /lol-champ-select/v1/session/timer. The values are as
-// of InternalNowInEpochMs, the client's clock when it last updated them.
-type ChampSelectTimer struct {
-	AdjustedTimeLeftInPhase int64  `json:"adjustedTimeLeftInPhase"`
-	InternalNowInEpochMs    int64  `json:"internalNowInEpochMs"`
-	IsInfinite              bool   `json:"isInfinite"`
-	Phase                   string `json:"phase"`
-	TotalTimeInPhase        int64  `json:"totalTimeInPhase"`
-}
-
-// GetChampSelectTimer reads the champion select timer.
-func GetChampSelectTimer() (ChampSelectTimer, error) {
-	var timer ChampSelectTimer
-	err := getJSON("/lol-champ-select/v1/session/timer", &timer)
-	return timer, err
+// GameflowMapID returns the map of the coming game (11 Summoner's Rift,
+// 12 ARAM, ...) from the gameflow session.
+func GameflowMapID() (int, error) {
+	var session struct {
+		GameData struct {
+			Queue struct {
+				MapID int `json:"mapId"`
+			} `json:"queue"`
+		} `json:"gameData"`
+		Map struct {
+			ID int `json:"id"`
+		} `json:"map"`
+	}
+	if err := getJSON("/lol-gameflow/v1/session", &session); err != nil {
+		return 0, err
+	}
+	if session.GameData.Queue.MapID != 0 {
+		return session.GameData.Queue.MapID, nil
+	}
+	return session.Map.ID, nil
 }
 
 type regionLocaleResponse struct {

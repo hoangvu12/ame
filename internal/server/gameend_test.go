@@ -1,94 +1,74 @@
 package server
 
 import (
-	"sync/atomic"
 	"testing"
 	"time"
-
-	"github.com/hoangvu12/ame/internal/ltk"
 )
 
-// expectGameEndWaiter makes the after-game waiter fast and observable. The
-// test must let it finish (waitGameEnd) before its stubs are restored.
-func expectGameEndWaiter(t *testing.T) chan struct{} {
+func fastPatchWatch(t *testing.T) chan struct{} {
 	t.Helper()
-	ended := make(chan struct{})
-	oldPoll := gameEndPoll
-	gameEndPoll = 5 * time.Millisecond
-	gameEndMu.Lock()
-	gameEndNotified = ended
-	gameEndMu.Unlock()
-	t.Cleanup(func() {
-		gameEndPoll = oldPoll
-		gameEndMu.Lock()
-		gameEndNotified = nil
-		gameEndMu.Unlock()
-		mapPrepTimerMu.Lock()
-		if mapPrepTimer != nil {
-			mapPrepTimer.Stop()
-		}
-		mapPrepTimerMu.Unlock()
-	})
-	return ended
+	done := make(chan struct{})
+	oldPoll := patchWatchPoll
+	patchWatchPoll = 5 * time.Millisecond
+	patchWatchMu.Lock()
+	patchWatchDone = done
+	patchWatchMu.Unlock()
+	t.Cleanup(func() { patchWatchPoll = oldPoll })
+	return done
 }
 
-func waitGameEnd(t *testing.T, ended chan struct{}) {
+func waitPatchWatch(t *testing.T, done chan struct{}) {
 	t.Helper()
 	select {
-	case <-ended:
+	case <-done:
 	case <-time.After(3 * time.Second):
-		t.Fatal("the after-game waiter never finished")
+		t.Fatal("the patch watcher never stopped")
 	}
 }
 
-func mapPrepScheduled() bool {
-	mapPrepTimerMu.Lock()
-	defer mapPrepTimerMu.Unlock()
-	return mapPrepTimer != nil && mapPrepTimer.Stop()
-}
-
-// The post-game cleanup arrived while League's process was still closing
-// (22:11:54): it is declined, then runs once the process is gone, and the
-// map preparation follows.
-func TestDeclinedCleanupRunsWhenTheGameEnds(t *testing.T) {
-	stubs := stubLateChange(t, true, ltk.Prepared{}, matchTiming{}, 15*time.Second)
-	var game atomic.Bool
-	game.Store(true)
-	gameRunning = game.Load
-	ended := expectGameEndWaiter(t)
-	conn, peer := loopbackClient(t)
-	handleCleanupRequest(conn)
-	if msg := readStatus(t, peer); msg.Status != "cleanupDeclined" {
-		t.Fatalf("status=%+v", msg)
+func TestPatchNeeded(t *testing.T) {
+	cases := []struct {
+		phase   string
+		sawGame bool
+		want    bool
+	}{
+		{"ChampSelect", false, true},
+		{"GameStart", false, true},
+		{"Reconnect", true, true},
+		{"InProgress", true, true},
+		{"WaitingForStats", true, false},
+		{"EndOfGame", true, false},
+		{"Lobby", false, false},
+		{"Matchmaking", false, false},
+		{"ReadyCheck", false, false},
+		{"None", false, false},
 	}
-	time.Sleep(30 * time.Millisecond)
-	if stubs.disarms != 0 {
-		t.Fatal("disarmed while League ran")
-	}
-	game.Store(false)
-	waitGameEnd(t, ended)
-	if stubs.disarms != 1 || stubs.stops != 0 {
-		t.Fatalf("disarms=%d stops=%d, want one disarm after the game", stubs.disarms, stubs.stops)
-	}
-	if !mapPrepScheduled() {
-		t.Fatal("no map preparation after the game")
+	for _, c := range cases {
+		stubGame(t, false, true, c.phase)
+		if got := patchNeeded(c.sawGame); got != c.want {
+			t.Errorf("phase %s after a game=%v: needed=%v, want %v", c.phase, c.sawGame, got, c.want)
+		}
 	}
 }
 
-// A set armed after the game ended is for the next match; the late cleanup
-// must not take it away.
-func TestDeclinedCleanupSparesTheNextMatchSet(t *testing.T) {
-	stubs := stubLateChange(t, true, ltk.Prepared{Armed: true}, matchTiming{}, 15*time.Second)
-	var game atomic.Bool
-	game.Store(true)
-	gameRunning = game.Load
-	ended := expectGameEndWaiter(t)
-	conn, peer := loopbackClient(t)
-	handleCleanupRequest(conn)
-	readStatus(t, peer)
-	game.Store(false)
-	waitGameEnd(t, ended)
-	if stubs.disarms != 0 {
-		t.Fatal("the late cleanup disarmed the set for the next match")
+func TestWatcherRestoresAfterADodge(t *testing.T) {
+	stubs := stubGame(t, false, true, "Lobby")
+	done := fastPatchWatch(t)
+	watchPatch()
+	waitPatchWatch(t, done)
+	if stubs.restores.Load() != 1 {
+		t.Fatalf("restores=%d, want 1", stubs.restores.Load())
+	}
+}
+
+func TestCleanupDuringAMatchRestoresAfterIt(t *testing.T) {
+	stubs := stubGame(t, true, true, "InProgress")
+	done := fastPatchWatch(t)
+	HandleCleanup()
+	stubs.phase.Store("EndOfGame")
+	stubs.game.Store(false)
+	waitPatchWatch(t, done)
+	if stubs.restores.Load() != 1 {
+		t.Fatalf("restores=%d after the game, want 1", stubs.restores.Load())
 	}
 }

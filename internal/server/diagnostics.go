@@ -10,7 +10,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"time"
 
@@ -43,44 +42,20 @@ func redactDiagnostic(data []byte) []byte {
 
 type diagnosticSource struct {
 	path, name string
-	modified   time.Time
 }
 
 // Only known log locations are inspected; never recurse through settings or caches.
-func diagnosticSources(local, roaming string) []diagnosticSource {
+func diagnosticSources(local string) []diagnosticSource {
 	var sources []diagnosticSource
 	if local != "" {
 		for i, suffix := range []string{"", ".1", ".2"} {
 			sources = append(sources, diagnosticSource{path: filepath.Join(local, "ame", "logs", "launch.jsonl"+suffix), name: fmt.Sprintf("ame/launch-%d.jsonl", i)})
 		}
 	}
-	var manager []diagnosticSource
-	for _, root := range []string{local, roaming} {
-		if root == "" {
-			continue
-		}
-		dir := filepath.Join(root, "dev.leaguetoolkit.manager", "logs")
-		entries, _ := os.ReadDir(dir)
-		for _, entry := range entries {
-			if entry.Type()&os.ModeSymlink != 0 || entry.IsDir() || !strings.HasSuffix(strings.ToLower(entry.Name()), ".log") {
-				continue
-			}
-			info, err := entry.Info()
-			if err != nil || !info.Mode().IsRegular() {
-				continue
-			}
-			manager = append(manager, diagnosticSource{path: filepath.Join(dir, entry.Name()), modified: info.ModTime()})
-		}
-	}
-	sort.SliceStable(manager, func(i, j int) bool { return manager[i].modified.After(manager[j].modified) })
-	for i := 0; i < len(manager) && i < 3; i++ {
-		manager[i].name = fmt.Sprintf("ltk/manager-%d.log", i)
-		sources = append(sources, manager[i])
-	}
 	return sources
 }
 
-func buildDiagnosticZIP(local, roaming, version string) ([]byte, error) {
+func buildDiagnosticZIP(local, version string) ([]byte, error) {
 	var buf bytes.Buffer
 	zw := zip.NewWriter(&buf)
 	add := func(name string, data []byte) error {
@@ -92,7 +67,7 @@ func buildDiagnosticZIP(local, roaming, version string) ([]byte, error) {
 		return err
 	}
 	var included []string
-	for _, source := range diagnosticSources(local, roaming) {
+	for _, source := range diagnosticSources(local) {
 		info, err := os.Lstat(source.path)
 		if err != nil || !info.Mode().IsRegular() {
 			continue
@@ -128,7 +103,7 @@ func buildDiagnosticZIP(local, roaming, version string) ([]byte, error) {
 		}
 		included = append(included, source.name)
 	}
-	metadata := fmt.Sprintf("ame diagnostics\nVersion: %s\nExported UTC: %s\nIncluded: %s\nOnly available log tails (up to 512 KiB each, 6 files) are included. Missing/unreadable logs are skipped.\nNo settings, caches or packages. Redaction is best effort: review before sharing. No automatic upload.\n", version, time.Now().UTC().Format(time.RFC3339), strings.Join(included, ", "))
+	metadata := fmt.Sprintf("ame diagnostics\nVersion: %s\nExported UTC: %s\nIncluded: %s\nOnly available log tails (up to 512 KiB each, 3 files) are included. Missing/unreadable logs are skipped.\nNo settings, caches or packages. Redaction is best effort: review before sharing. No automatic upload.\n", version, time.Now().UTC().Format(time.RFC3339), strings.Join(included, ", "))
 	if err := add("README.txt", redactDiagnostic([]byte(metadata))); err != nil {
 		return nil, err
 	}
@@ -141,7 +116,7 @@ func buildDiagnosticZIP(local, roaming, version string) ([]byte, error) {
 // saveDiagnosticZIP avoids Chromium download handling in the embedded League
 // client. Use a unique file and reveal it without putting its path in a shell.
 func saveDiagnosticZIP() (string, error) {
-	data, err := buildDiagnosticZIP(os.Getenv("LOCALAPPDATA"), os.Getenv("APPDATA"), display.GetVersion())
+	data, err := buildDiagnosticZIP(os.Getenv("LOCALAPPDATA"), display.GetVersion())
 	if err != nil {
 		return "", err
 	}
@@ -189,7 +164,7 @@ func handleDiagnosticsDownload(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
 		return
 	}
-	data, err := buildDiagnosticZIP(os.Getenv("LOCALAPPDATA"), os.Getenv("APPDATA"), display.GetVersion())
+	data, err := buildDiagnosticZIP(os.Getenv("LOCALAPPDATA"), display.GetVersion())
 	if err != nil {
 		http.Error(w, "Unable to create diagnostics ZIP", http.StatusInternalServerError)
 		return

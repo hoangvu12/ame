@@ -20,12 +20,12 @@ import (
 	"github.com/hoangvu12/ame/internal/game"
 	"github.com/hoangvu12/ame/internal/i18n"
 	"github.com/hoangvu12/ame/internal/lcu"
-	"github.com/hoangvu12/ame/internal/ltk"
 	"github.com/hoangvu12/ame/internal/server"
 	"github.com/hoangvu12/ame/internal/setup"
 	"github.com/hoangvu12/ame/internal/skin"
 	"github.com/hoangvu12/ame/internal/startup"
 	"github.com/hoangvu12/ame/internal/updater"
+	"github.com/hoangvu12/ame/internal/wadalign"
 )
 
 // Version is set at build time via -ldflags
@@ -367,6 +367,9 @@ func runLauncher() {
 }
 
 func main() {
+	if hasFlag("--restore") {
+		os.Exit(runRestore())
+	}
 	minimized = hasFlag("--minimized")
 	restarting := hasFlag("--restarting")
 
@@ -440,15 +443,8 @@ func main() {
 	// The session's log starts here, so what happens during setup is kept.
 	display.OpenDiagnostics(Version)
 
-	// Players usually open League first and ame inside champion select. The
-	// manager's own start takes seconds, so it runs beside ame's setup
-	// rather than after it.
-	if lcu.IsClientRunning() {
-		go func() {
-			if err := ltk.WarmManagerEarly(); err != nil {
-				display.Log("LTK: early manager start: " + err.Error())
-			}
-		}()
+	wadalign.Logf = func(format string, args ...any) {
+		display.Log(fmt.Sprintf(format, args...))
 	}
 
 	// Wire up uninstall callback to trigger graceful exit
@@ -507,8 +503,6 @@ func main() {
 
 	// Check if plugin reinstall is needed (after an update)
 	if updater.NeedsPluginReinstall(Version) {
-		fmt.Println("  Updating runtime...")
-		setup.SetupModTools()
 		fmt.Println("  Updating plugin...")
 		setup.DetectAndSetPenguPaths()
 		setup.SetupPlugin(setupConfig.PluginURL)

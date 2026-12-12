@@ -9,7 +9,6 @@ import (
 	"io"
 	"net/http"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -33,8 +32,6 @@ type modMeta struct {
 	Name     string `json:"Name"`
 	Champion string `json:"Champion,omitempty"`
 }
-
-var hiddenAttr = &syscall.SysProcAttr{HideWindow: true}
 
 // generateID creates a unique ID for a new custom mod.
 func generateID() string {
@@ -392,78 +389,6 @@ func copyImageFile(src, modDir string) error {
 
 	_, err = io.Copy(dstFile, srcFile)
 	return err
-}
-
-// --- Junction helpers ---
-
-// CreateJunction creates a Windows directory junction from linkDir to targetDir.
-func CreateJunction(linkDir, targetDir string) error {
-	cmd := exec.Command("cmd", "/c", "mklink", "/J", linkDir, targetDir)
-	cmd.SysProcAttr = hiddenAttr
-	return cmd.Run()
-}
-
-// isReparsePoint checks if a path is a junction or symlink (reparse point).
-func isReparsePoint(path string) bool {
-	p, err := syscall.UTF16PtrFromString(path)
-	if err != nil {
-		return false
-	}
-	attrs, err := syscall.GetFileAttributes(p)
-	if err != nil {
-		return false
-	}
-	const FILE_ATTRIBUTE_REPARSE_POINT = 0x400
-	return attrs&FILE_ATTRIBUTE_REPARSE_POINT != 0
-}
-
-// CleanModsDir safely removes the mods directory, handling junctions properly.
-// Junctions are removed with os.Remove (just removes the reparse point),
-// regular directories are removed with os.RemoveAll.
-func CleanModsDir() {
-	entries, err := os.ReadDir(config.ModsDir)
-	if err != nil {
-		return
-	}
-
-	for _, entry := range entries {
-		entryPath := filepath.Join(config.ModsDir, entry.Name())
-		if isReparsePoint(entryPath) {
-			os.Remove(entryPath)
-		} else {
-			os.RemoveAll(entryPath)
-		}
-	}
-
-	os.RemoveAll(config.ModsDir)
-}
-
-// SetupCustomModJunctions creates junctions in the mods directory for each
-// enabled custom mod. Returns the list of mod directory names for --mods: arg.
-func SetupCustomModJunctions() []string {
-	enabled := config.GetEnabledCustomMods()
-	if len(enabled) == 0 {
-		return nil
-	}
-
-	var modNames []string
-	for _, mod := range enabled {
-		srcDir := filepath.Join(config.CustomModsDir, mod.ID)
-		if _, err := os.Stat(srcDir); err != nil {
-			continue
-		}
-
-		linkName := "custom_" + mod.ID
-		linkDir := filepath.Join(config.ModsDir, linkName)
-
-		if err := CreateJunction(linkDir, srcDir); err != nil {
-			continue
-		}
-
-		modNames = append(modNames, linkName)
-	}
-
-	return modNames
 }
 
 // --- Champion auto-detection ---

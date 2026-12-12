@@ -5,10 +5,10 @@ A League of Legends skin changer for Windows. Lets you select and apply skins di
 ## How it works
 
 1. Detects your League of Legends installation automatically
-2. Sets up Pengu Loader and the bundled LTK runtime on first run
+2. Sets up Pengu Loader on first run
 3. Injects a plugin into the League client that adds skin selection UI
 4. Communicates over WebSocket between the plugin and the Go backend
-5. Downloads pre-built skin packages for your game version and uses the signed LTK runtime to apply them
+5. Downloads pre-built skin packages for your game version and writes them into the game's own files for the match (WadAlign, a port of Rose's), restoring the originals afterwards
 
 ## Requirements
 
@@ -34,12 +34,11 @@ time of the failure. An abrupt power loss can still lose the most recent writes.
 
 ## Building from source
 
-Requires Go 1.21+, Rust, and PowerShell on Windows.
+Requires Go 1.22+ and a C compiler for cgo (MinGW-w64 gcc on PATH) on Windows.
 
 ```
-./tools/ltk-runtime/build.ps1
 go mod tidy
-go build -trimpath -ldflags="-s -w" -o dist/ame.exe ./cmd/ame
+CGO_ENABLED=1 go build -trimpath -ldflags="-s -w" -o dist/ame.exe ./cmd/ame
 ```
 
 Skin packages are downloaded from
@@ -53,11 +52,11 @@ cmd/ame/        Main application entry point
 internal/
   config/       Settings persistence
   game/         Game directory detection
-  modtools/     Overlay runtime dispatch
-  ltk/          Bundled signed host and overlay builder
   server/       WebSocket server
   setup/        First-run setup
-  skin/         Skin download and extraction
+  skin/         Skin download
+  wadalign/     Places skin packages into the game's WAD files
+  wadpatch/     Writes those patches into the game files and restores them
   updater/      Auto-update from GitHub releases
 src/            League client plugin (JavaScript)
 ```
@@ -82,11 +81,8 @@ This is an unofficial fan-made tool. It is not endorsed by Riot Games. Use at yo
 
 ## Runtime notes
 
-The runtime is bundled with AME and applies skin packages through a
-hash-pinned mod runtime; its build inputs live in `tools/ltk-runtime`. Packages
-are made for one game build: after a League patch, skins are unavailable until
+Packages are made for one game build: after a League patch, skins are unavailable until
 packages for the new build are published, rather than applying stale ones.
 
 `go test ./...` covers the normal unit suite. Set `AME_TEST_GAME_DIR` to the installed `Game` directory
-(with `AME_TEST_CELESTIAL_INDEX`) for the offline Celestial routing test. `AME_TEST_LTK=1` enables a signed
-host configuration-only test; it does not scan for or attach to a game.
+(with `AME_TEST_CELESTIAL_INDEX`) for the offline Celestial routing test.

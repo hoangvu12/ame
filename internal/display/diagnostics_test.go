@@ -37,7 +37,7 @@ func TestDiagnosticsSurviveReopenAndRotate(t *testing.T) {
 }
 
 func TestDiagnosticScopeAndRedaction(t *testing.T) {
-	for _, msg := range []string{"Apply: begin", "[Resume] remote thread timed out", "Unstuck: attempting game termination", "Mod-tools: stderr: failure", "Preparation hook handoff incomplete: timeout", "Preparation complete, runtime handoff ready"} {
+	for _, msg := range []string{"Apply: begin", "[Resume] remote thread timed out", "Unstuck: attempting game termination", "WadAlign: left out skin.zip: no slot fits", "Preparation hook handoff incomplete: timeout", "Preparation complete, runtime handoff ready"} {
 		if !launchDiagnostic(msg) {
 			t.Errorf("lost diagnostic %q", msg)
 		}
